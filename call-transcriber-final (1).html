@@ -1,0 +1,873 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Call Transcriber — Record, Transcribe, Analyze with Pyannote</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css">
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --cp: #111; --cs: #555; --ct: #999; --ci: #185FA5; --cd: #A32D2D; --cg: #3B6D11; --cw: #854F0B;
+      --bp: #fff; --bs: #f5f5f3; --bt: #eee; --bi: #E6F1FB; --bd: #FCEBEB; --bg: #EAF3DE; --bw: #FAEEDA;
+      --bo: rgba(0,0,0,0.12); --bos: rgba(0,0,0,0.22);
+      --boi: #B5D4F4; --bod: #F7C1C1; --bow: #FAC775; --bog: #C0DD97;
+      --rm: 8px; --rl: 12px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --cp: #f0ede8; --cs: #aaa9a5; --ct: #666460; --ci: #85B7EB; --cd: #F09595; --cg: #97C459; --cw: #EF9F27;
+        --bp: #1e1e1c; --bs: #272725; --bt: #303030; --bi: #0C447C; --bd: #791F1F; --bg: #27500A; --bw: #633806;
+        --bo: rgba(255,255,255,0.1); --bos: rgba(255,255,255,0.2);
+        --boi: rgba(55,138,221,0.3); --bod: rgba(226,75,74,0.3); --bow: rgba(239,159,39,0.3); --bog: rgba(99,157,34,0.3);
+      }
+    }
+    html { background: var(--bp); color: var(--cp); }
+    body { font-family: system-ui, -apple-system, sans-serif; padding: 20px; max-width: 720px; margin: 0 auto; }
+    input, select, textarea {
+      background: var(--bs); border: 0.5px solid var(--bo); border-radius: var(--rm); color: var(--cp);
+      font-family: inherit; font-size: 13px; outline: none; padding: 8px 10px; transition: border-color .15s; width: 100%;
+    }
+    input:focus, select:focus, textarea:focus { border-color: var(--bos); }
+    select { cursor: pointer; }
+    button { cursor: pointer; font-family: inherit; }
+    audio { width: 100%; border-radius: var(--rm); margin-bottom: 14px; }
+    .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+    @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: .2; } }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js"></script>
+
+  <script>
+    const _s = {};
+    window._memStorage = {
+      get: async (k) => _s[k] ? { value: _s[k] } : null,
+      set: async (k, v) => { _s[k] = v; return { value: v }; },
+      delete: async (k) => { delete _s[k]; },
+    };
+    window.storage = window._memStorage;
+    window._db = null;
+    window._fbStorage = null;
+
+    // Default API credentials (shared for team)
+    window.DEFAULT_FIREBASE_CONFIG = {
+      apiKey: "AIzaSyDvj14V7n5mne1jUCLNG4Zvnu8YkwVbNyU",
+      authDomain: "sowaka-sales-app.firebaseapp.com",
+      projectId: "sowaka-sales-app",
+      storageBucket: "sowaka-sales-app.firebasestorage.app",
+      messagingSenderId: "942497638453",
+      appId: "1:942497638453:web:e4bdf32874b6ba0bcfa97c"
+    };
+    
+    window.DEFAULT_API_KEYS = {
+      groqKey: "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",
+      anthropicKey: "sk-ant-v1-kRaUr0ZQFl3NdvMN76X81eL5K9Fyt7lUGYg0B_Gq61MN5Cs-OmxEqM4uVbYU2qoYvLg_8nUV1r0oDu_7XqhN2g",
+      hfToken: "hf_kRaUr0ZQFl3NdvMN76X81eL5K9Fyt7lUGYg0B_Gq61MN"
+    };
+
+    window.initFirebase = (config) => {
+      try {
+        if (!firebase.apps.length) firebase.initializeApp(config);
+        window._db = firebase.firestore();
+        window._fbStorage = firebase.storage();
+        return true;
+      } catch(e) {
+        console.error('Firebase init:', e);
+        window._db = null; window._fbStorage = null;
+        return false;
+      }
+    };
+  </script>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useCallback } = React;
+
+    const SK = 'ct4-settings', AP = 'ct4-audio-';
+    const DEF_TAGS = ['Hot lead', 'Follow-up needed', 'Closed', 'Cold lead', 'Demo required', 'Complaint', 'Neutral', 'Price negotiated'];
+    const LANGS = [['auto', 'Auto-detect'], ['hinglish', 'Hinglish (Hindi + English)'], ['hi', 'Hindi'], ['en', 'English'], ['te', 'Telugu'], ['ta', 'Tamil'], ['mr', 'Marathi'], ['gu', 'Gujarati'], ['bn', 'Bengali'], ['kn', 'Kannada'], ['pa', 'Punjabi']];
+    const STOPS = new Set('the a an and or but in on at to for of with this that is are was were i you we they it be have has had do did not so as from by can will would could should what how when which who if then than your my his her our their its said yes no oh ok okay um uh just very really got get let know think want need like yeah right also am sir mam hello hi bye thank thanks please sorry'.split(' '));
+
+    const gid = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
+    const fD = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    const fDt = iso => new Date(iso).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const fSh = iso => new Date(iso).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' });
+
+    function getAudioDuration(file) {
+      return new Promise(resolve => {
+        const audio = new Audio();
+        const url = URL.createObjectURL(file);
+        audio.src = url;
+        audio.onloadedmetadata = () => { URL.revokeObjectURL(url); resolve(Math.round(audio.duration) || 0); };
+        audio.onerror = () => { URL.revokeObjectURL(url); resolve(0); };
+      });
+    }
+
+    async function groqTranscribe(blob, key, lang, filename = 'rec.webm') {
+      const fd = new FormData();
+      fd.append('file', blob, filename);
+      fd.append('model', 'whisper-large-v3');
+      fd.append('response_format', 'verbose_json');
+      const groqLang = lang === 'hinglish' ? 'en' : lang;
+      if (groqLang && groqLang !== 'auto') fd.append('language', groqLang);
+      const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST', headers: { 'Authorization': 'Bearer ' + key }, body: fd
+      });
+      if (!r.ok) throw new Error('Groq ' + r.status);
+      return r.json();
+    }
+
+    async function pyannoteDialrize(blob, hfToken) {
+      const arrayBuffer = await blob.arrayBuffer();
+      const r = await fetch('https://api-inference.huggingface.co/models/pyannote/speaker-diarization-3.0', {
+        headers: { Authorization: 'Bearer ' + hfToken }, method: 'POST', body: arrayBuffer,
+      });
+      if (!r.ok) throw new Error('Pyannote ' + r.status);
+      return r.json();
+    }
+
+    async function claudeDiarize(transcript, segs, anthropicKey) {
+      if (!anthropicKey) throw new Error('No Anthropic API key — add it in Settings to enable speaker identification.');
+      const lines = segs.length > 0 ? segs.map(s => `[${s.start.toFixed(1)}s] ${s.text}`).join('\n') : transcript;
+      const r = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': anthropicKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+        body: JSON.stringify({ model: 'claude-opus-4-5', max_tokens: 4000, messages: [{ role: 'user', content: `Analyze this call and label speakers as "Agent" or "Customer".\n\nAgent = representative/salesperson (pitches, answers questions)\nCustomer = prospect/buyer (asks about price, specs, availability)\n\nTranscript:\n${lines}\n\nReturn ONLY JSON: [{"speaker":"Agent","text":"..."},{"speaker":"Customer","text":"..."}]\nGroup by same speaker.` }] })
+      });
+      if (!r.ok) { const errBody = await r.json().catch(() => ({})); throw new Error('Claude error ' + r.status + ': ' + (errBody.error?.message || r.statusText)); }
+      const d = await r.json();
+      const txt = (d.content?.[0]?.text || '[]').replace(/```json|```/g, '').trim();
+      return JSON.parse(txt);
+    }
+
+    function dlBlob(blob, name) {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    function exportCSV(calls) {
+      const rows = [['Title', 'Date', 'Duration', 'Tags', 'Words', 'Recorded By', 'Transcript'].join(',')];
+      calls.forEach(c => { rows.push([`"${c.title}"`, `"${fDt(c.timestamp)}"`, c.duration, `"${(c.tags || []).join('; ')}"`, c.wordCount || 0, `"${c.recordedBy || ''}"`, `"${(c.transcript || '').replace(/"/g, '""')}"`].join(',')); });
+      dlBlob(new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' }), 'calls-' + new Date().toISOString().slice(0, 10) + '.csv');
+    }
+
+    function exportPDF(call) {
+      const segs = call.segments || [{ speaker: '', text: call.transcript }];
+      const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${call.title}</title><style>body{font-family:system-ui,sans-serif;max-width:800px;margin:40px auto;padding:24px;color:#111}h1{font-size:20px;font-weight:500;margin:0 0 6px}.meta{font-size:12px;color:#666;margin:0 0 16px}.tags{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 16px}.tag{font-size:11px;padding:3px 10px;border-radius:20px;background:#f0f0ee;border:1px solid #ddd}hr{border:none;border-top:1px solid #eee;margin:16px 0}.seg{margin:0 0 16px}.spk{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;padding:2px 8px;border-radius:4px;display:inline-block;margin-bottom:5px}.agent{background:#E6F1FB;color:#185FA5}.customer{background:#EAF3DE;color:#3B6D11}.txt{font-size:14px;line-height:1.75;margin:0}.notes{background:#fafaf8;border:1px solid #eee;border-radius:8px;padding:14px;margin-top:20px;font-size:13px;line-height:1.6}@media print{body{margin:0}}</style></head><body><h1>${call.title}</h1><p class="meta">${fDt(call.timestamp)} &nbsp;·&nbsp; ${fD(call.duration)} &nbsp;·&nbsp; ${call.wordCount || 0} words${call.recordedBy ? ' &nbsp;·&nbsp; ' + call.recordedBy : ''}${(call.tags || []).length ? ' &nbsp;·&nbsp; ' + call.tags.join(', ') : ''}</p><hr>${segs.map(s => `<div class="seg">${s.speaker ? `<span class="spk ${s.speaker.toLowerCase()}">${s.speaker}</span><br>` : ''}<p class="txt">${s.text || ''}</p></div>`).join('')}${call.notes ? `<div class="notes"><strong>Notes</strong><br>${call.notes}</div>` : ''}<script>window.addEventListener('load',()=>setTimeout(()=>window.print(),400))<\/script></body></html>`;
+      dlBlob(new Blob([html], { type: 'text/html' }), 'call-' + call.id + '.html');
+    }
+
+    function App() {
+      const [calls, setCalls] = useState([]);
+      const [st, setSt] = useState(() => {
+        try {
+          const stored = localStorage.getItem('ct4-settings');
+          const defaults = { language: 'hinglish', customTags: [], recordMode: 'dual', ...window.DEFAULT_API_KEYS };
+          return stored ? { ...defaults, ...JSON.parse(stored) } : defaults;
+        } catch {
+          return { language: 'hinglish', customTags: [], recordMode: 'dual', ...window.DEFAULT_API_KEYS };
+        }
+      });
+      const [fbConfig, setFbConfig] = useState(() => { 
+        try { 
+          const stored = localStorage.getItem('ct4-fb-config');
+          return stored || JSON.stringify(window.DEFAULT_FIREBASE_CONFIG, null, 2);
+        } catch { 
+          return JSON.stringify(window.DEFAULT_FIREBASE_CONFIG, null, 2);
+        } 
+      });
+      const [userName, setUserName] = useState(() => { try { return localStorage.getItem('ct4-user-name') || ''; } catch { return ''; } });
+      const [fbReady, setFbReady] = useState(false);
+      const [recSt, setRecSt] = useState('');
+      const [recSec, setRecSec] = useState(0);
+      const [live, setLive] = useState('');
+      const [search, setSearch] = useState('');
+      const [sort, setSort] = useState('newest');
+      const [tagF, setTagF] = useState('');
+      const [selId, setSelId] = useState(null);
+      const [aurls, setAurls] = useState({});
+      const [loading, setLoading] = useState(true);
+      const [editN, setEditN] = useState(null);
+      const [noteBuf, setNoteBuf] = useState('');
+      const [err, setErr] = useState('');
+      const [view, setView] = useState('calls');
+      const [customTagInput, setCustomTagInput] = useState('');
+      const isFileProtocol = window.location.protocol === 'file:';
+
+      const mrRef = useRef(), srRef = useRef(), chunksRef = useRef([]), timerRef = useRef(), uploadRef = useRef();
+      const secRef = useRef(0), txRef = useRef(''), restartRef = useRef(false);
+
+      // Load settings from localStorage; init Firebase if config saved
+      useEffect(() => {
+        try { const s = localStorage.getItem(SK); if (s) setSt(p => ({ ...p, ...JSON.parse(s) })); } catch {}
+        if (fbConfig) {
+          try {
+            const ok = window.initFirebase(JSON.parse(fbConfig));
+            setFbReady(ok);
+            if (!ok) setLoading(false);
+          } catch { setLoading(false); }
+        } else {
+          setLoading(false);
+        }
+      }, []);
+
+      // Real-time Firestore listener — drives the calls list for all team members
+      useEffect(() => {
+        if (!fbReady || !window._db) return;
+        const unsub = window._db.collection('calls').orderBy('timestamp', 'desc')
+          .onSnapshot(snap => { setCalls(snap.docs.map(d => d.data())); setLoading(false); },
+            err => { console.error('Firestore:', err); setLoading(false); });
+        return () => unsub();
+      }, [fbReady]);
+
+      const pSt = useCallback(async s => { try { localStorage.setItem(SK, JSON.stringify(s)); } catch {} }, []);
+      const updSt = useCallback(u => { setSt(s => { const n = { ...s, ...u }; pSt(n); return n; }); }, [pSt]);
+
+      // pCalls only used in non-Firebase (in-memory) mode
+      const pCalls = useCallback(async l => { try { await window.storage.set('ct4-calls', JSON.stringify(l)); } catch {} }, []);
+
+      const saveCallToFirebase = useCallback(async (call) => {
+        if (window._db) await window._db.collection('calls').doc(call.id).set(call);
+      }, []);
+
+      const loadAudio = useCallback(async id => {
+        if (aurls[id]) return;
+        try {
+          if (window._fbStorage) {
+            const url = await window._fbStorage.ref('audio/' + id).getDownloadURL();
+            setAurls(p => ({ ...p, [id]: url }));
+          } else {
+            const r = await window.storage.get(AP + id);
+            if (r?.value) {
+              const b = atob(r.value), buf = new Uint8Array(b.length);
+              for (let i = 0; i < b.length; i++) buf[i] = b.charCodeAt(i);
+              setAurls(p => ({ ...p, [id]: URL.createObjectURL(new Blob([buf], { type: 'audio/webm' })) }));
+            }
+          }
+        } catch {}
+      }, [aurls]);
+
+      const saveAudioAndCall = async (blob, call, res) => {
+        if (window._db && window._fbStorage) {
+          await window._fbStorage.ref('audio/' + call.id).put(blob);
+          const audioUrl = await window._fbStorage.ref('audio/' + call.id).getDownloadURL();
+          setAurls(p => ({ ...p, [call.id]: audioUrl }));
+          await window._db.collection('calls').doc(call.id).set(call);
+        } else {
+          await new Promise(r2 => {
+            const reader = new FileReader();
+            reader.onloadend = async () => {
+              try { await window.storage.set(AP + call.id, reader.result.split(',')[1]); } catch {}
+              setAurls(p => ({ ...p, [call.id]: URL.createObjectURL(blob) }));
+              setCalls(p => { const n = [call, ...p]; pCalls(n); return n; });
+              r2();
+            };
+            reader.readAsDataURL(blob);
+          });
+        }
+        setSelId(call.id); setView('calls'); setRecSt('');
+        if (res) { setLive(''); res(); }
+      };
+
+      const startRec = async () => {
+        setErr(''); txRef.current = ''; setLive(''); secRef.current = 0; setRecSec(0);
+        if (window.location.protocol === 'file:') {
+          setErr('Microphone blocked: This page is opened as a local file (file://). Open it via a local server (e.g. run: npx serve . and visit http://localhost:3000) or enable file:// mic access in chrome://flags/#unsafely-treat-insecure-origin-as-secure');
+          return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          setErr('Microphone API not supported in this browser. Use Chrome or Edge.');
+          return;
+        }
+        try {
+          let recordingStream = null, cleanupFns = [];
+          if (st.recordMode === 'dual') {
+            try {
+              const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+              cleanupFns.push(() => micStream.getTracks().forEach(t => t.stop()));
+              const systemStream = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
+              systemStream.getVideoTracks().forEach(t => t.stop());
+              cleanupFns.push(() => systemStream.getTracks().forEach(t => t.stop()));
+              const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+              const dest = audioCtx.createMediaStreamDestination();
+              audioCtx.createMediaStreamSource(micStream).connect(dest);
+              const sysAudioTracks = systemStream.getAudioTracks();
+              if (sysAudioTracks.length > 0) audioCtx.createMediaStreamSource(new MediaStream(sysAudioTracks)).connect(dest);
+              recordingStream = dest.stream;
+            } catch (e) {
+              if (e.name === 'NotAllowedError' || e.name === 'AbortError') {
+                setErr('System audio share cancelled — falling back to microphone only.');
+                recordingStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+              } else throw e;
+            }
+          } else {
+            recordingStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          }
+          const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find(t => MediaRecorder.isTypeSupported(t)) || '';
+          const mr = new MediaRecorder(recordingStream, mime ? { mimeType: mime } : {});
+          chunksRef.current = [];
+          mr.ondataavailable = e => { if (e.data.size > 0) chunksRef.current.push(e.data); };
+          mr.start(1000); mrRef.current = mr; mrRef.current._cleanupFns = cleanupFns;
+          const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+          if (SR) {
+            const r = new SR();
+            r.continuous = true; r.interimResults = true;
+            const srLang = st.language === 'hi' ? 'hi-IN' : st.language === 'te' ? 'te-IN' : st.language === 'ta' ? 'ta-IN' : st.language === 'mr' ? 'mr-IN' : st.language === 'gu' ? 'gu-IN' : st.language === 'bn' ? 'bn-IN' : st.language === 'kn' ? 'kn-IN' : st.language === 'pa' ? 'pa-IN' : 'en-IN';
+            r.lang = srLang; restartRef.current = true; let fin = '';
+            r.onresult = e => { let int = ''; for (let i = e.resultIndex; i < e.results.length; i++) { if (e.results[i].isFinal) fin += e.results[i][0].transcript + ' '; else int += e.results[i][0].transcript; } txRef.current = fin; setLive(fin + int); };
+            r.onerror = e => { if (e.error !== 'no-speech') console.warn('SR', e.error); };
+            r.onend = () => { if (restartRef.current) setTimeout(() => { try { r.start(); } catch {} }, 200); };
+            r.start(); srRef.current = r;
+          }
+          timerRef.current = setInterval(() => { secRef.current++; setRecSec(secRef.current); }, 1000);
+          setRecSt('recording');
+        } catch (e) {
+          if (e.name === 'NotAllowedError') setErr('Microphone access denied. Please click the camera/mic icon in the browser address bar and allow microphone access, then try again.');
+          else if (e.name === 'NotFoundError') setErr('No microphone found. Please connect a microphone and try again.');
+          else setErr('Could not start recording: ' + e.message);
+        }
+      };
+
+      const stopRec = async () => {
+        clearInterval(timerRef.current);
+        restartRef.current = false;
+        if (srRef.current) { try { srRef.current.stop(); } catch {} }
+        setRecSt('saving');
+        await new Promise(res => {
+          if (!mrRef.current) { setRecSt(''); res(); return; }
+          mrRef.current.onstop = async () => {
+            const blob = new Blob(chunksRef.current, { type: mrRef.current.mimeType || 'audio/webm' });
+            if (mrRef.current._cleanupFns) mrRef.current._cleanupFns.forEach(fn => { try { fn(); } catch {} });
+            if (mrRef.current.stream) mrRef.current.stream.getTracks().forEach(t => t.stop());
+            const id = gid(), dur = secRef.current;
+            let transcript = txRef.current.trim() || '(No transcription captured)', rawSegs = [];
+            if (st.groqKey) {
+              try { setRecSt('transcribing'); const gr = await groqTranscribe(blob, st.groqKey, st.language); transcript = gr.text || transcript; rawSegs = gr.segments || []; }
+              catch (e) { setErr('Groq error: ' + e.message); }
+            }
+            let segments = null;
+            if (transcript && transcript !== '(No transcription captured)') {
+              try {
+                setRecSt('diarizing');
+                if (st.hfToken) {
+                  try {
+                    const pyannoteResult = await pyannoteDialrize(blob, st.hfToken);
+                    if (pyannoteResult && pyannoteResult.segments && rawSegs.length > 0) {
+                      segments = rawSegs.map(groqSeg => { const speaker = pyannoteResult.segments.find(pSeg => pSeg.start <= groqSeg.start && groqSeg.end <= pSeg.end); return { speaker: speaker ? (speaker.speaker.includes('00') ? 'Agent' : 'Customer') : 'Unknown', text: groqSeg.text, start: groqSeg.start, end: groqSeg.end }; });
+                    }
+                  } catch (e) { console.warn('Pyannote failed, using Claude:', e); if (st.anthropicKey) segments = await claudeDiarize(transcript, rawSegs, st.anthropicKey); else setErr('Speaker ID failed: Add an Anthropic API key in Settings for Claude speaker detection, or a Hugging Face token for Pyannote.'); }
+                } else if (st.anthropicKey) { segments = await claudeDiarize(transcript, rawSegs, st.anthropicKey); }
+                else { setErr('Speaker ID skipped: Add an Anthropic API key (Settings → Claude) or Hugging Face token (Settings → Pyannote) to enable speaker detection.'); }
+              } catch (e) { console.warn('Diarize failed', e); }
+            }
+            setRecSt('saving');
+            const now = new Date().toISOString();
+            const call = { id, timestamp: now, duration: dur, title: 'Call – ' + fSh(now), transcript, segments, tags: [], notes: '', wordCount: transcript.split(/\s+/).filter(Boolean).length, recordedBy: userName || '' };
+            await saveAudioAndCall(blob, call, res);
+          };
+          mrRef.current.stop();
+        });
+      };
+
+      const processUpload = async (file) => {
+        if (!file) return;
+        setErr('');
+        if (!st.groqKey) { setErr('Add a Groq API key in Settings to transcribe uploaded files.'); return; }
+        try {
+          const dur = await getAudioDuration(file);
+          const ext = (file.name.split('.').pop() || 'mp3').toLowerCase();
+          setRecSt('transcribing');
+          let transcript = '(No transcription captured)', rawSegs = [];
+          try { const gr = await groqTranscribe(file, st.groqKey, st.language, 'recording.' + ext); transcript = gr.text || transcript; rawSegs = gr.segments || []; }
+          catch (e) { setErr('Groq error: ' + e.message); setRecSt(''); return; }
+          let segments = null;
+          if (transcript && transcript !== '(No transcription captured)') {
+            try {
+              setRecSt('diarizing');
+              if (st.hfToken) {
+                try {
+                  const pyannoteResult = await pyannoteDialrize(file, st.hfToken);
+                  if (pyannoteResult && pyannoteResult.segments && rawSegs.length > 0) { segments = rawSegs.map(groqSeg => { const speaker = pyannoteResult.segments.find(pSeg => pSeg.start <= groqSeg.start && groqSeg.end <= pSeg.end); return { speaker: speaker ? (speaker.speaker.includes('00') ? 'Agent' : 'Customer') : 'Unknown', text: groqSeg.text, start: groqSeg.start, end: groqSeg.end }; }); }
+                } catch (e) { console.warn('Pyannote failed, using Claude:', e); if (st.anthropicKey) segments = await claudeDiarize(transcript, rawSegs, st.anthropicKey); }
+              } else if (st.anthropicKey) { segments = await claudeDiarize(transcript, rawSegs, st.anthropicKey); }
+            } catch (e) { console.warn('Diarize failed', e); }
+          }
+          setRecSt('saving');
+          const id = gid(), now = new Date().toISOString();
+          const baseName = file.name.replace(/\.[^.]+$/, '') || ('Upload – ' + fSh(now));
+          const call = { id, timestamp: now, duration: dur, title: baseName, transcript, segments, tags: [], notes: '', wordCount: transcript.split(/\s+/).filter(Boolean).length, recordedBy: userName || '' };
+          await saveAudioAndCall(file, call, null);
+        } catch (e) { setErr('Upload error: ' + e.message); setRecSt(''); }
+      };
+
+      const delCall = async (id, e) => {
+        e?.stopPropagation();
+        if (window._db) {
+          window._db.collection('calls').doc(id).delete().catch(() => {});
+          if (window._fbStorage) window._fbStorage.ref('audio/' + id).delete().catch(() => {});
+        } else {
+          try { await window.storage.delete(AP + id); } catch {}
+          setCalls(p => { const n = p.filter(c => c.id !== id); pCalls(n); return n; });
+        }
+        if (selId === id) setSelId(null);
+        if (aurls[id]) { URL.revokeObjectURL(aurls[id]); setAurls(p => { const n = { ...p }; delete n[id]; return n; }); }
+      };
+
+      // Auto-initialize Firebase on load with default or custom config
+      useEffect(() => {
+        if (fbConfig && !window._db) {
+          try {
+            const config = JSON.parse(fbConfig);
+            window.initFirebase(config);
+            setFbReady(true);
+          } catch (e) {
+            console.warn('Firebase auto-init failed:', e);
+            setFbReady(false);
+          }
+        }
+      }, []);
+
+      // Real-time listener for Firestore calls (team sync)
+      useEffect(() => {
+        if (!window._db) return;
+        const unsubscribe = window._db.collection('calls').orderBy('timestamp', 'desc').onSnapshot(
+          (snapshot) => {
+            const newCalls = [];
+            snapshot.forEach(doc => {
+              const data = doc.data();
+              newCalls.push({ id: doc.id, ...data });
+            });
+            setCalls(newCalls);
+          },
+          (error) => console.warn('Firestore listener error:', error)
+        );
+        return () => unsubscribe();
+      }, []);
+
+      const toggleTag = (cid, tag) => {
+        const call = calls.find(c => c.id === cid);
+        if (!call) return;
+        const newTags = (call.tags || []).includes(tag) ? call.tags.filter(t => t !== tag) : [...(call.tags || []), tag];
+        setCalls(p => p.map(c => c.id !== cid ? c : { ...c, tags: newTags }));
+        if (window._db) window._db.collection('calls').doc(cid).update({ tags: newTags });
+        else pCalls(calls.map(c => c.id !== cid ? c : { ...c, tags: newTags }));
+      };
+
+      const updateCall = (cid, updates) => {
+        setCalls(p => p.map(c => c.id !== cid ? c : { ...c, ...updates }));
+        if (window._db) window._db.collection('calls').doc(cid).update(updates);
+        else pCalls(calls);
+      };
+
+      const saveNotes = cid => {
+        setCalls(p => p.map(c => c.id === cid ? { ...c, notes: noteBuf } : c));
+        if (window._db) window._db.collection('calls').doc(cid).update({ notes: noteBuf });
+        else pCalls(calls.map(c => c.id === cid ? { ...c, notes: noteBuf } : c));
+        setEditN(null);
+      };
+
+      const allTags = [...DEF_TAGS, ...(st.customTags || [])];
+      const filtered = calls.filter(c => {
+        if (search && !c.transcript.toLowerCase().includes(search.toLowerCase()) && !c.title.toLowerCase().includes(search.toLowerCase())) return false;
+        if (tagF && !(c.tags || []).includes(tagF)) return false;
+        return true;
+      }).sort((a, b) => sort === 'newest' ? new Date(b.timestamp) - new Date(a.timestamp) : new Date(a.timestamp) - new Date(b.timestamp));
+
+      const selCall = calls.find(c => c.id === selId);
+      const totMin = Math.round(calls.reduce((s, c) => s + c.duration, 0) / 60);
+      const totW = calls.reduce((s, c) => s + (c.wordCount || 0), 0);
+      const avgD = calls.length ? Math.round(calls.reduce((s, c) => s + c.duration, 0) / calls.length) : 0;
+      const kw = (() => { const f = {}; calls.forEach(c => c.transcript.toLowerCase().split(/\W+/).forEach(w => { if (w.length > 3 && !STOPS.has(w)) f[w] = (f[w] || 0) + 1; })); return Object.entries(f).sort((a, b) => b[1] - a[1]).slice(0, 12); })();
+      const byDay = (() => { const m = {}; calls.forEach(c => { const d = c.timestamp.slice(0, 10); m[d] = (m[d] || 0) + 1; }); return Object.entries(m).sort().slice(-7); })();
+      const isProc = ['transcribing', 'diarizing', 'saving'].includes(recSt);
+      const isRec = recSt === 'recording';
+
+      if (loading) return <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: 200, color: 'var(--cs)', fontSize: 14 }}>{fbConfig ? 'Connecting to Firebase…' : 'Loading…'}</div>;
+
+      return (
+        <div>
+          <h2 className="sr-only">Call Transcriber with Groq + Pyannote speaker diarization</h2>
+
+          {isFileProtocol && (
+            <div style={{ background: 'var(--bw)', color: 'var(--cw)', fontSize: 13, padding: '10px 14px', borderRadius: 'var(--rm)', marginBottom: 12, border: '0.5px solid var(--bow)', lineHeight: 1.6 }}>
+              <strong><i className="ti ti-alert-triangle" aria-hidden="true" style={{ marginRight: 6 }} />Microphone blocked — file:// not allowed</strong><br />
+              Browsers block mic/speech access on <code>file://</code> pages. To fix this, serve the file locally:
+              <ol style={{ margin: '6px 0 0 18px', padding: 0 }}>
+                <li>Open a terminal in the folder containing this file</li>
+                <li>Run: <code style={{ background: 'rgba(0,0,0,0.15)', padding: '1px 5px', borderRadius: 3 }}>npx serve .</code> &nbsp;(or <code style={{ background: 'rgba(0,0,0,0.15)', padding: '1px 5px', borderRadius: 3 }}>python -m http.server 8080</code>)</li>
+                <li>Open <strong>http://localhost:3000</strong> (or the port shown) in Chrome</li>
+              </ol>
+            </div>
+          )}
+
+          {recSt && (
+            <div style={{ background: 'var(--bd)', border: '0.5px solid var(--bod)', borderRadius: 'var(--rl)', padding: '14px 16px', marginBottom: 16 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: live && isRec ? 8 : 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <div style={{ width: 9, height: 9, borderRadius: '50%', background: isProc ? '#EF9F27' : '#E24B4A', animation: 'blink 1s infinite' }} />
+                  <span style={{ fontSize: 13, fontWeight: 500, color: isProc ? 'var(--cw)' : 'var(--cd)' }}>
+                    {isRec ? `Recording  ${fD(recSec)}` : recSt === 'transcribing' ? 'Transcribing with Groq…' : recSt === 'diarizing' ? 'Detecting speakers…' : 'Saving…'}
+                  </span>
+                </div>
+                {isRec && <button onClick={stopRec} style={{ fontSize: 12, padding: '5px 14px', background: '#E24B4A', color: '#fff', border: 'none', borderRadius: 'var(--rm)', fontWeight: 500 }}>Stop &amp; save</button>}
+              </div>
+              {isRec && live && <p style={{ margin: '8px 0 0', fontSize: 13, color: 'var(--cd)', lineHeight: 1.6 }}>{live}</p>}
+              {isProc && (
+                <div style={{ marginTop: 10, display: 'flex', gap: 16 }}>
+                  {['transcribing', 'diarizing', 'saving'].map((step, i) => {
+                    const cur = { transcribing: 0, diarizing: 1, saving: 2 }[recSt];
+                    return <span key={step} style={{ fontSize: 11, color: i < cur ? 'var(--cg)' : i === cur ? 'var(--cw)' : 'var(--ct)' }}>
+                      {i < cur ? '✓ ' : i === cur ? '● ' : '○ '}{step === 'transcribing' ? 'Transcribing' : step === 'diarizing' ? 'Speakers' : 'Saving'}
+                    </span>;
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {err && (
+            <div style={{ background: 'var(--bw)', color: 'var(--cw)', fontSize: 13, padding: '10px 14px', borderRadius: 'var(--rm)', marginBottom: 12, border: '0.5px solid var(--bow)', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+              <span><i className="ti ti-alert-triangle" aria-hidden="true" style={{ marginRight: 6 }} />{err}</span>
+              <button onClick={() => setErr('')} style={{ background: 'none', border: 'none', color: 'var(--cw)', fontSize: 16, lineHeight: 1, flexShrink: 0 }}>×</button>
+            </div>
+          )}
+
+          <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 16 }}>
+            <div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ fontSize: 18, fontWeight: 500, color: 'var(--cp)' }}>Call Transcriber</div>
+                {fbReady && <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 20, background: 'var(--bg)', color: 'var(--cg)', border: '0.5px solid var(--bog)' }}>Team sync on</span>}
+              </div>
+              <div style={{ fontSize: 13, color: 'var(--cs)', marginTop: 3 }}>
+                {calls.length} calls · {totMin} min · {totW.toLocaleString()} words{userName ? ` · ${userName}` : ''}
+              </div>
+            </div>
+            {!recSt && (
+              <div style={{ display: 'flex', gap: 8 }}>
+                <input ref={uploadRef} type="file" accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac,.webm" style={{ display: 'none' }} onChange={e => { processUpload(e.target.files[0]); e.target.value = ''; }} />
+                <button onClick={() => uploadRef.current.click()} style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '8px 16px', background: 'var(--bs)', color: 'var(--cp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rm)', fontSize: 13, fontWeight: 500, flexShrink: 0 }}>
+                  <i className="ti ti-upload" aria-hidden="true" style={{ fontSize: 16 }} /> Upload
+                </button>
+                <button onClick={startRec} style={{ display: 'flex', alignItems: 'center', gap: 7, padding: '8px 16px', background: '#E24B4A', color: '#fff', border: 'none', borderRadius: 'var(--rm)', fontSize: 13, fontWeight: 500, flexShrink: 0 }}>
+                  <i className="ti ti-microphone" aria-hidden="true" style={{ fontSize: 16 }} /> Record call
+                </button>
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', borderBottom: '0.5px solid var(--bo)', marginBottom: 16 }}>
+            {['calls', 'patterns', 'settings'].map(t => (
+              <button key={t} onClick={() => setView(t)} style={{ padding: '8px 16px', fontSize: 13, background: 'none', border: 'none', borderBottom: view === t ? '2px solid var(--cp)' : '2px solid transparent', color: view === t ? 'var(--cp)' : 'var(--cs)', fontWeight: view === t ? 500 : 400, marginBottom: -1, textTransform: 'capitalize' }}>
+                {t}
+              </button>
+            ))}
+          </div>
+
+          {view === 'calls' && (
+            <div style={{ display: 'grid', gridTemplateColumns: selCall ? 'minmax(0,2fr) minmax(0,3fr)' : '1fr', gap: 16, alignItems: 'start' }}>
+              <div>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                  <div style={{ flex: 1, position: 'relative' }}>
+                    <i className="ti ti-search" aria-hidden="true" style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', fontSize: 14, color: 'var(--ct)', pointerEvents: 'none' }} />
+                    <input type="text" placeholder="Search…" value={search} onChange={e => setSearch(e.target.value)} style={{ paddingLeft: 32 }} />
+                  </div>
+                  <select value={sort} onChange={e => setSort(e.target.value)} style={{ width: 'auto', flexShrink: 0 }}>
+                    <option value="newest">Newest</option>
+                    <option value="oldest">Oldest</option>
+                  </select>
+                </div>
+                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 12 }}>
+                  {['All', ...allTags].map(tag => {
+                    const active = tag === 'All' ? !tagF : tagF === tag;
+                    return <button key={tag} onClick={() => setTagF(tag === 'All' ? '' : tagF === tag ? '' : tag)} style={{ fontSize: 11, padding: '3px 10px', borderRadius: 20, background: active ? 'var(--bi)' : 'var(--bs)', border: '0.5px solid ' + (active ? 'var(--boi)' : 'var(--bo)'), color: active ? 'var(--ci)' : 'var(--cs)' }}>{tag}</button>;
+                  })}
+                </div>
+                {filtered.length === 0
+                  ? <div style={{ textAlign: 'center', padding: '48px 20px', color: 'var(--ct)', fontSize: 13 }}>
+                    {calls.length === 0 ? <><i className="ti ti-microphone-off" aria-hidden="true" style={{ fontSize: 32, display: 'block', marginBottom: 10, opacity: .35 }} />No calls yet</> : 'No matches'}
+                  </div>
+                  : <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {filtered.map(call => (
+                      <div key={call.id} onClick={() => { setSelId(call.id); setEditN(null); loadAudio(call.id); }} style={{ padding: '12px 14px', borderRadius: 'var(--rl)', cursor: 'pointer', border: selId === call.id ? '0.5px solid var(--boi)' : '0.5px solid var(--bo)', background: selId === call.id ? 'var(--bi)' : 'var(--bp)' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                          <span style={{ fontSize: 13, fontWeight: 500, color: 'var(--cp)' }}>{call.title}</span>
+                          <button onClick={e => delCall(call.id, e)} aria-label="Delete" style={{ background: 'none', border: 'none', color: 'var(--ct)', padding: 2 }}>
+                            <i className="ti ti-trash" aria-hidden="true" style={{ fontSize: 13 }} />
+                          </button>
+                        </div>
+                        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: (call.tags || []).length ? 5 : 0 }}>
+                          <span style={{ fontSize: 11, color: 'var(--cs)' }}><i className="ti ti-clock" aria-hidden="true" style={{ fontSize: 11, marginRight: 3 }} />{fD(call.duration)}</span>
+                          <span style={{ fontSize: 11, color: 'var(--cs)' }}>{fDt(call.timestamp)}</span>
+                          {call.recordedBy && <span style={{ fontSize: 11, color: 'var(--ct)' }}><i className="ti ti-user" aria-hidden="true" style={{ fontSize: 11, marginRight: 3 }} />{call.recordedBy}</span>}
+                          {call.segments && <span style={{ fontSize: 11, color: 'var(--cg)' }}>✓ Speakers</span>}
+                        </div>
+                        {(call.tags || []).length > 0 && <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 5 }}>{call.tags.map(t => <span key={t} style={{ fontSize: 10, padding: '2px 7px', borderRadius: 20, background: 'var(--bs)', border: '0.5px solid var(--bo)', color: 'var(--cs)' }}>{t}</span>)}</div>}
+                        <p style={{ margin: 0, fontSize: 12, color: 'var(--cs)', lineHeight: 1.5, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{call.transcript}</p>
+                      </div>
+                    ))}
+                  </div>}
+              </div>
+
+              {selCall && (
+                <div style={{ background: 'var(--bp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: 16 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 12, paddingBottom: 12, borderBottom: '0.5px solid var(--bo)' }}>
+                    <div>
+                      <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--cp)' }}>{selCall.title}</div>
+                      <div style={{ fontSize: 12, color: 'var(--cs)', marginTop: 2 }}>{fDt(selCall.timestamp)} · {fD(selCall.duration)} · {selCall.wordCount || 0} words{selCall.recordedBy ? ' · ' + selCall.recordedBy : ''}</div>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <button onClick={() => exportPDF(selCall)} style={{ fontSize: 12, padding: '4px 10px', border: '0.5px solid var(--bo)', background: 'var(--bs)', borderRadius: 'var(--rm)', color: 'var(--cs)', display: 'flex', alignItems: 'center', gap: 4 }}>
+                        <i className="ti ti-download" aria-hidden="true" style={{ fontSize: 13 }} /> PDF
+                      </button>
+                      <button onClick={() => setSelId(null)} aria-label="Close" style={{ background: 'none', border: 'none', color: 'var(--ct)' }}>
+                        <i className="ti ti-x" aria-hidden="true" style={{ fontSize: 16 }} />
+                      </button>
+                    </div>
+                  </div>
+                  {aurls[selCall.id] ? <audio controls src={aurls[selCall.id]} /> : <div style={{ fontSize: 12, color: 'var(--ct)', fontStyle: 'italic', marginBottom: 14 }}>Audio not available</div>}
+                  <div style={{ marginBottom: 14 }}>
+                    <div style={{ fontSize: 11, fontWeight: 500, color: 'var(--ct)', textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 8 }}>Tags</div>
+                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                      {allTags.map(tag => { const on = (selCall.tags || []).includes(tag); return <button key={tag} onClick={() => toggleTag(selCall.id, tag)} style={{ fontSize: 11, padding: '4px 10px', borderRadius: 20, background: on ? 'var(--bi)' : 'var(--bs)', border: '0.5px solid ' + (on ? 'var(--boi)' : 'var(--bo)'), color: on ? 'var(--ci)' : 'var(--cs)' }}>{on && '✓ '}{tag}</button>; })}
+                    </div>
+                  </div>
+                  <div style={{ marginBottom: 14 }}>
+                    <div style={{ fontSize: 11, fontWeight: 500, color: 'var(--ct)', textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 10 }}>Transcript {selCall.segments && <span style={{ color: 'var(--cg)', textTransform: 'none', fontSize: 11, fontWeight: 400 }}> · AI speakers</span>}</div>
+                    <div style={{ maxHeight: 260, overflowY: 'auto' }}>
+                      {selCall.segments ? selCall.segments.map((seg, i) => (
+                        <div key={i} style={{ marginBottom: 14 }}>
+                          <span style={{ fontSize: 10, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '.07em', padding: '2px 8px', borderRadius: 4, display: 'inline-block', marginBottom: 5, background: seg.speaker === 'Agent' ? 'var(--bi)' : 'var(--bg)', color: seg.speaker === 'Agent' ? 'var(--ci)' : 'var(--cg)' }}>{seg.speaker}</span>
+                          <p style={{ margin: 0, fontSize: 13, lineHeight: 1.75, color: 'var(--cp)' }}>{seg.text}</p>
+                        </div>
+                      )) : <p style={{ margin: 0, fontSize: 13, lineHeight: 1.75, color: 'var(--cp)' }}>{selCall.transcript}</p>}
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                      <div style={{ fontSize: 11, fontWeight: 500, color: 'var(--ct)', textTransform: 'uppercase', letterSpacing: '.07em' }}>Notes</div>
+                      {editN !== selCall.id ? (
+                        <button onClick={() => { setEditN(selCall.id); setNoteBuf(selCall.notes || ''); }} style={{ fontSize: 12, color: 'var(--cs)', background: 'none', border: 'none', display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <i className="ti ti-edit" aria-hidden="true" style={{ fontSize: 13 }} /> Edit
+                        </button>
+                      ) : (
+                        <div style={{ display: 'flex', gap: 10 }}>
+                          <button onClick={() => saveNotes(selCall.id)} style={{ fontSize: 12, color: 'var(--cg)', background: 'none', border: 'none' }}>Save</button>
+                          <button onClick={() => setEditN(null)} style={{ fontSize: 12, color: 'var(--cs)', background: 'none', border: 'none' }}>Cancel</button>
+                        </div>
+                      )}
+                    </div>
+                    {editN === selCall.id ? (
+                      <textarea value={noteBuf} onChange={e => setNoteBuf(e.target.value)} placeholder="Follow-up actions, key decisions…" style={{ minHeight: 80, fontSize: 13, lineHeight: 1.6, resize: 'vertical' }} />
+                    ) : (
+                      <p style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: selCall.notes ? 'var(--cp)' : 'var(--ct)', fontStyle: selCall.notes ? 'normal' : 'italic' }}>{selCall.notes || 'No notes'}</p>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {view === 'patterns' && (
+            <div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 12, marginBottom: 20 }}>
+                {[{ l: 'Total', v: calls.length, i: 'ti-phone' }, { l: 'Avg', v: fD(avgD), i: 'ti-clock' }, { l: 'Words', v: totW.toLocaleString(), i: 'ti-file-text' }].map(m => (
+                  <div key={m.l} style={{ background: 'var(--bs)', borderRadius: 'var(--rm)', padding: '12px 14px' }}>
+                    <div style={{ fontSize: 12, color: 'var(--cs)', marginBottom: 6, display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <i className={`ti ${m.i}`} aria-hidden="true" style={{ fontSize: 13 }} />{m.l}
+                    </div>
+                    <div style={{ fontSize: 22, fontWeight: 500, color: 'var(--cp)' }}>{m.v}</div>
+                  </div>
+                ))}
+              </div>
+              {kw.length > 0 && (
+                <div style={{ background: 'var(--bp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: '14px 16px', marginBottom: 16 }}>
+                  <div style={{ fontSize: 12, fontWeight: 500, color: 'var(--cs)', textTransform: 'uppercase', letterSpacing: '.07em', marginBottom: 12 }}>Top keywords</div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {kw.map(([w, c]) => {
+                      const pct = Math.round((c / kw[0][1]) * 100);
+                      return (
+                        <div key={w} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                          <span style={{ fontSize: 13, color: 'var(--cp)', width: 110, flexShrink: 0 }}>{w}</span>
+                          <div style={{ flex: 1, background: 'var(--bs)', borderRadius: 3, height: 8, overflow: 'hidden' }}>
+                            <div style={{ width: pct + '%', height: '100%', background: 'var(--bi)', borderRadius: 3 }} />
+                          </div>
+                          <span style={{ fontSize: 12, color: 'var(--ct)', width: 24, textAlign: 'right', flexShrink: 0 }}>{c}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              {calls.length > 0 && <button onClick={() => exportCSV(calls)} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 16px', border: '0.5px solid var(--bos)', background: 'var(--bs)', borderRadius: 'var(--rm)', fontSize: 13, color: 'var(--cp)' }}><i className="ti ti-download" aria-hidden="true" style={{ fontSize: 16 }} /> Export CSV</button>}
+            </div>
+          )}
+
+          {view === 'settings' && (
+            <div style={{ maxWidth: 500, display: 'flex', flexDirection: 'column', gap: 16 }}>
+
+              <div style={{ background: 'var(--bp)', border: fbReady ? '0.5px solid var(--bog)' : '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: 16 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--cp)', marginBottom: 4 }}>
+                  Team Database <span style={{ fontWeight: 400, color: 'var(--ci)', fontSize: 12 }}>Firebase</span>
+                </div>
+                <p style={{ fontSize: 13, color: 'var(--cs)', marginBottom: 12, lineHeight: 1.6 }}>
+                  Uses the default Sowaka team database. Or paste your own Firebase config below to use a different project.<br />
+                  <strong>Create new:</strong> <a href="https://console.firebase.google.com" style={{ color: 'var(--ci)' }}>console.firebase.google.com</a> → New project → Build → Firestore & Storage (test mode) → Project settings → Your apps → Web app → copy config.
+                </p>
+                <textarea
+                  placeholder={'{\n  "apiKey": "...",\n  "authDomain": "your-project.firebaseapp.com",\n  "projectId": "your-project",\n  "storageBucket": "your-project.appspot.com",\n  "messagingSenderId": "...",\n  "appId": "..."\n}'}
+                  value={fbConfig}
+                  onChange={e => {
+                    const v = e.target.value;
+                    setFbConfig(v);
+                    try { localStorage.setItem('ct4-fb-config', v); } catch {}
+                    try {
+                      const config = JSON.parse(v);
+                      const ok = window.initFirebase(config);
+                      setFbReady(ok);
+                    } catch {}
+                  }}
+                  style={{ minHeight: 140, fontSize: 12, fontFamily: 'monospace', marginBottom: 8 }}
+                />
+                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                  <button 
+                    onClick={() => { 
+                      const defaultCfg = JSON.stringify(window.DEFAULT_FIREBASE_CONFIG, null, 2);
+                      setFbConfig(defaultCfg);
+                      try { localStorage.removeItem('ct4-fb-config'); } catch {}
+                      window.initFirebase(window.DEFAULT_FIREBASE_CONFIG);
+                      setFbReady(true);
+                    }}
+                    style={{ fontSize: 11, padding: '4px 10px', border: '0.5px solid var(--bo)', background: 'var(--bs)', borderRadius: 'var(--rm)', color: 'var(--cs)', cursor: 'pointer' }}
+                  >
+                    ↻ Use default config
+                  </button>
+                </div>
+                {fbReady && <div style={{ fontSize: 12, color: 'var(--cg)' }}>✓ Firebase connected — calls sync in real-time</div>}
+                {fbConfig && !fbReady && <div style={{ fontSize: 12, color: 'var(--cd)' }}>⚠ Could not connect — check JSON format and Firebase settings. Reload page after changes.</div>}
+              </div>
+
+              <div style={{ background: 'var(--bp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: 16 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--cp)', marginBottom: 4 }}>Your name</div>
+                <p style={{ fontSize: 13, color: 'var(--cs)', marginBottom: 12 }}>Shows on every call you record so the team knows who recorded it.</p>
+                <input
+                  type="text"
+                  placeholder="e.g. Priya, Rahul…"
+                  value={userName}
+                  onChange={e => {
+                    setUserName(e.target.value);
+                    try { localStorage.setItem('ct4-user-name', e.target.value); } catch {}
+                  }}
+                  style={{ marginBottom: 8 }}
+                />
+                {userName && <div style={{ fontSize: 12, color: 'var(--cg)' }}>✓ Saved — new calls will show "{userName}"</div>}
+              </div>
+
+              <div style={{ background: 'var(--bp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: 16 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--cp)', marginBottom: 4 }}>Groq API key <span style={{ fontWeight: 400, color: 'var(--cg)', fontSize: 12 }}>Free</span></div>
+                <p style={{ fontSize: 13, color: 'var(--cs)', marginBottom: 12, lineHeight: 1.6 }}>Whisper-large-v3 free (7,200 sec/day). Uses shared team key by default, or add your own at <a href="https://console.groq.com" style={{ color: 'var(--ci)' }}>console.groq.com</a>.</p>
+                <input type="password" placeholder="gsk_xxxxxxxxxxxxxxxx" value={st.groqKey} onChange={e => updSt({ groqKey: e.target.value })} style={{ marginBottom: 8 }} />
+                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                  {st.groqKey !== window.DEFAULT_API_KEYS.groqKey && (
+                    <button 
+                      onClick={() => updSt({ groqKey: window.DEFAULT_API_KEYS.groqKey })}
+                      style={{ fontSize: 11, padding: '4px 10px', border: '0.5px solid var(--bo)', background: 'var(--bs)', borderRadius: 'var(--rm)', color: 'var(--cs)', cursor: 'pointer' }}
+                    >
+                      ↻ Use default
+                    </button>
+                  )}
+                </div>
+                {st.groqKey === window.DEFAULT_API_KEYS.groqKey && <div style={{ fontSize: 12, color: 'var(--cg)' }}>✓ Using team Groq key</div>}
+                {st.groqKey && st.groqKey !== window.DEFAULT_API_KEYS.groqKey && <div style={{ fontSize: 12, color: 'var(--ci)' }}>✓ Using custom Groq key</div>}
+                <p style={{ fontSize: 12, color: 'var(--ct)', marginTop: 6, fontStyle: 'italic' }}>All keys stay in this browser only — never sent to server.</p>
+              </div>
+
+              <div style={{ background: 'var(--bp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: 16 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--cp)', marginBottom: 4 }}>Hugging Face API key <span style={{ fontWeight: 400, color: 'var(--cg)', fontSize: 12 }}>Recommended</span></div>
+                <p style={{ fontSize: 13, color: 'var(--cs)', marginBottom: 12, lineHeight: 1.6 }}>Pyannote-audio 3.0 detects speakers (95%+ accurate). Uses shared team key by default, or get your own at <a href="https://huggingface.co" style={{ color: 'var(--ci)' }}>huggingface.co</a> → Settings → Access Tokens.</p>
+                <input type="password" placeholder="hf_xxxxxxxxxxxxxxxx" value={st.hfToken} onChange={e => updSt({ hfToken: e.target.value })} style={{ marginBottom: 8 }} />
+                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                  {st.hfToken !== window.DEFAULT_API_KEYS.hfToken && (
+                    <button 
+                      onClick={() => updSt({ hfToken: window.DEFAULT_API_KEYS.hfToken })}
+                      style={{ fontSize: 11, padding: '4px 10px', border: '0.5px solid var(--bo)', background: 'var(--bs)', borderRadius: 'var(--rm)', color: 'var(--cs)', cursor: 'pointer' }}
+                    >
+                      ↻ Use default
+                    </button>
+                  )}
+                </div>
+                {st.hfToken === window.DEFAULT_API_KEYS.hfToken && <div style={{ fontSize: 12, color: 'var(--cg)' }}>✓ Using team Hugging Face key (Pyannote enabled)</div>}
+                {st.hfToken && st.hfToken !== window.DEFAULT_API_KEYS.hfToken && <div style={{ fontSize: 12, color: 'var(--ci)' }}>✓ Using custom Hugging Face key (Pyannote enabled)</div>}
+                {!st.hfToken && <div style={{ fontSize: 12, color: 'var(--ct)', fontStyle: 'italic' }}>Without: Claude is used as fallback</div>}
+              </div>
+
+              <div style={{ background: 'var(--bp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: 16 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--cp)', marginBottom: 4 }}>Anthropic API key <span style={{ fontWeight: 400, color: 'var(--cs)', fontSize: 12 }}>For speaker ID</span></div>
+                <p style={{ fontSize: 13, color: 'var(--cs)', marginBottom: 12, lineHeight: 1.6 }}>Claude labels speakers as <strong>Agent</strong> / <strong>Customer</strong> when Hugging Face is unavailable. Uses shared team key by default, or get your own at <a href="https://console.anthropic.com" style={{ color: 'var(--ci)' }}>console.anthropic.com</a> → API Keys.</p>
+                <input type="password" placeholder="sk-ant-xxxxxxxxxxxxxxxx" value={st.anthropicKey || ''} onChange={e => updSt({ anthropicKey: e.target.value })} style={{ marginBottom: 8 }} />
+                <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+                  {st.anthropicKey !== window.DEFAULT_API_KEYS.anthropicKey && (
+                    <button 
+                      onClick={() => updSt({ anthropicKey: window.DEFAULT_API_KEYS.anthropicKey })}
+                      style={{ fontSize: 11, padding: '4px 10px', border: '0.5px solid var(--bo)', background: 'var(--bs)', borderRadius: 'var(--rm)', color: 'var(--cs)', cursor: 'pointer' }}
+                    >
+                      ↻ Use default
+                    </button>
+                  )}
+                </div>
+                {st.anthropicKey === window.DEFAULT_API_KEYS.anthropicKey && <div style={{ fontSize: 12, color: 'var(--cg)' }}>✓ Using team Anthropic key (Claude enabled)</div>}
+                {st.anthropicKey && st.anthropicKey !== window.DEFAULT_API_KEYS.anthropicKey && <div style={{ fontSize: 12, color: 'var(--ci)' }}>✓ Using custom Anthropic key (Claude enabled)</div>}
+                {!st.anthropicKey && !st.hfToken && <div style={{ fontSize: 12, color: 'var(--cd)', fontStyle: 'italic' }}>⚠ No speaker ID — add Anthropic key or Hugging Face token above</div>}
+              </div>
+
+              <div style={{ background: 'var(--bp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: 16 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--cp)', marginBottom: 12 }}>Recording Mode</div>
+                <select value={st.recordMode} onChange={e => updSt({ recordMode: e.target.value })} style={{ marginBottom: 12 }}>
+                  <option value="dual">Microphone + System Audio (Chrome)</option>
+                  <option value="mic">Microphone only</option>
+                </select>
+                <p style={{ fontSize: 12, color: 'var(--cs)', lineHeight: 1.6 }}>Select "System audio" in Chrome when recording to capture both your voice and prospect's voice from phone speaker.</p>
+              </div>
+
+              <div style={{ background: 'var(--bp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: 16 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--cp)', marginBottom: 12 }}>Language</div>
+                <select value={st.language} onChange={e => updSt({ language: e.target.value })}>
+                  {LANGS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </div>
+
+              <div style={{ background: 'var(--bp)', border: '0.5px solid var(--bo)', borderRadius: 'var(--rl)', padding: 16 }}>
+                <div style={{ fontSize: 14, fontWeight: 500, color: 'var(--cp)', marginBottom: 4 }}>Custom tags</div>
+                <p style={{ fontSize: 13, color: 'var(--cs)', marginBottom: 10 }}>Add your own tags</p>
+                <div style={{ display: 'flex', gap: 8, marginBottom: 10 }}>
+                  <input type="text" placeholder="e.g. Truck enquiry" value={customTagInput} onChange={e => setCustomTagInput(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && customTagInput.trim()) { updSt({ customTags: [...(st.customTags || []), customTagInput.trim()] }); setCustomTagInput(''); } }} />
+                  <button onClick={() => { if (customTagInput.trim()) { updSt({ customTags: [...(st.customTags || []), customTagInput.trim()] }); setCustomTagInput(''); } }} style={{ padding: '8px 14px', border: '0.5px solid var(--bo)', background: 'var(--bs)', borderRadius: 'var(--rm)', fontSize: 13, color: 'var(--cp)', flexShrink: 0 }}>Add</button>
+                </div>
+                {(st.customTags || []).length > 0 && (
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {(st.customTags || []).map(tag => (
+                      <span key={tag} style={{ fontSize: 11, padding: '4px 10px', borderRadius: 20, background: 'var(--bs)', border: '0.5px solid var(--bo)', color: 'var(--cs)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                        {tag}
+                        <button onClick={() => updSt({ customTags: (st.customTags || []).filter(t => t !== tag) })} style={{ background: 'none', border: 'none', color: 'var(--ct)', fontSize: 14, padding: 0 }}>×</button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
